@@ -314,6 +314,7 @@ in the code:
 | `project.spec.ts` | The file index: exclusions, the entry budget, ranking, a symlink loop. |
 | `sessions.spec.ts` | The session list fold: label fallbacks, resumability, stable ordering. |
 | `terminal.spec.ts` | Raw mode, the alternate screen, and restoring both on every exit path. |
+| `stray-output.spec.ts` | Console/stderr capture, line splitting, and the sink recursion guard. |
 | `app.spec.ts` | The whole desktop: feed bytes in, assert on the frame. |
 | `app-windows.spec.ts` | The windows the host fills in, including every failure path. |
 | `integration.spec.ts` | Streaming, resize mid-stream, and a burst of mixed input. |
@@ -386,6 +387,16 @@ idempotent — but it is the signature of two writers taking turns on one altern
 screen, which is exactly how a terminal ends up in a mode nobody turns off. The app
 owns them now, because the app's renderer is also what decides whether the hardware
 cursor should be visible; the terminal owns only raw mode and the byte stream.
+
+**Why stderr is captured while the desktop owns the screen.** The app owning the
+alternate screen does not stop a plugin underneath it from writing to stderr. The
+DeepSeek adapter reports every successful model listing that way, because product
+profiles mount no console exporter for `ctx.logger`; on a pty the line lands in
+the cell grid, and the renderer repaints only changed cells, so it can remain
+until a full repaint. tvision captures `console.*` and `process.stderr.write` for
+exactly the lifetime of the alternate screen and routes the lines to the DSH
+logger. The shell gets stderr back on teardown, and a logger exporter that writes
+back to console cannot recurse through the same line.
 
 **Why there is a terminal size floor.** The first version had none, and at 24×8
 it drew a menu bar reading `File View Agent Too`, a window frame with no

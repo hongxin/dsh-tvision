@@ -25,7 +25,8 @@
 
 import { basename, dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -53,6 +54,7 @@ import { ProjectIndex } from './app/project.ts'
 import { createProjectWatcher } from './app/project-watch.ts'
 import { DEFAULT_SKIN_ID, findSkin, SKINS, skinOrDefault, type Skin } from './kit/skin.ts'
 import { ProcessTerminal } from './term/process-terminal.ts'
+import { captureStrayOutput, type StrayOutputSink } from './term/stray-output.ts'
 import { launchedProfileName, restartIntoSession } from './startup.ts'
 
 export { TvisionApp } from './app/app.ts'
@@ -119,6 +121,28 @@ export const PROJECT_REINDEX_DEBOUNCE_MS = 1500
 
 /** How many sessions get their title read, since each one costs a log read. */
 export const SESSION_TITLE_LIMIT = 40
+
+/**
+ * How long after mount before the windows that are not on screen at boot are
+ * filled: the session list (a store scan plus one log read per title), the
+ * project index walk, and the workspace watcher. None of them is needed for the
+ * first frame, and together they were ~2.5 s of an A53 board's path to it.
+ */
+export const POST_BOOT_WARMUP_MS = 1500
+
+/**
+ * Whether a path is the user's home directory. Both sides are resolved first,
+ * so a home reached through a symlink still counts.
+ * @param path - The project root as configured.
+ * @returns True when watching it would mean watching the whole home tree.
+ */
+export function isHomeDirectory(path: string): boolean {
+  try {
+    return realpathSync(path) === realpathSync(homedir())
+  } catch {
+    return false
+  }
+}
 
 /**
  * Whether an event is a tool result for a tool that could have changed files.
@@ -616,6 +640,25 @@ function describe(error: unknown): string {
 }
 
 /**
+ * Send a line captured from the process streams to DSH's logger.
+ *
+ * The logger has no console exporter in a product profile, so the line stays
+ * out of the terminal without being discarded: it remains in the diagnostic
+ * buffer. The format string is `%s` rather than the line itself because the
+ * logger applies printf substitutions, and a captured line containing `%s`
+ * would otherwise consume the next argument.
+ * @param ctx - Plugin context, for the logger.
+ * @returns The sink a screen-output guard calls.
+ */
+function screenOutputSink(ctx: Context): StrayOutputSink {
+  return (level, line) => {
+    if (level === 'error') ctx.logger.error('%s', line)
+    else if (level === 'warn') ctx.logger.warn('%s', line)
+    else ctx.logger.info('%s', line)
+  }
+}
+
+/**
  * The resume boot's splash screen, painted before the agent exists.
  *
  * The desktop mounts when the harness raises `agent/created`; a resumed agent
@@ -631,6 +674,10 @@ function describe(error: unknown): string {
 function installResumeSplash(ctx: Context, sessionId: string): { dismiss(): void } {
   const out = process.stdout
   const started = Date.now()
+  // The harness is still starting the session, and a plugin may log a model
+  // listing during that wait; the alternate screen is already the splash, so
+  // those lines belong in the logger, not across the status text.
+  const screen = captureStrayOutput(screenOutputSink(ctx))
   out.write('\u001B[?1049h\u001B[?25l\u001B[2J\u001B[H')
   const short = sessionId.length > 24 ? `${sessionId.slice(0, 21)}…` : sessionId
   const paint = (status: string): void => {
@@ -645,6 +692,7 @@ function installResumeSplash(ctx: Context, sessionId: string): { dismiss(): void
   }, 5000)
   const onInterrupt = (): void => {
     out.write('\u001B[?25h\u001B[?1049l')
+    screen.restore()
     process.exit(130)
   }
   process.on('SIGINT', onInterrupt)
@@ -661,6 +709,9 @@ function installResumeSplash(ctx: Context, sessionId: string): { dismiss(): void
         clearInterval(timer)
         process.off('SIGINT', onInterrupt)
         out.write(`\u001B[?25h\u001B[?1049l`)
+        // Restore before the error line: the shell is the screen again, and
+        // this diagnostic is the one the user needs to read.
+        screen.restore()
         process.stderr.write(`tvision: no session "${sessionId}" in this DSH home — check the id the goodbye printed.\n`)
         ctx.appExit?.(1)
       }
@@ -674,6 +725,7 @@ function installResumeSplash(ctx: Context, sessionId: string): { dismiss(): void
       dismissed = true
       clearInterval(timer)
       process.off('SIGINT', onInterrupt)
+      screen.restore()
     },
   }
 }
@@ -825,10 +877,12 @@ export function mount(input: MountInput): () => void {
     return next()
   })
 
-  // 5. The window contents the host owns. Both are populated once at mount and
-  //    refreshed on the events that can change them, never on the frame loop.
-  void app.refreshProject()
-  void refreshSessions()
+  // 5. The window contents the host owns. The Sessions and Project windows are
+  //    not on screen at boot, and filling them is the expensive half of mount:
+  //    listing sessions scans the whole store and reads up to SESSION_TITLE_LIMIT
+  //    logs for titles, the index walks the tree. So the first fill waits until
+  //    the desktop has drawn; later refreshes ride the events that change them,
+  //    never the frame loop.
   const offCreated = ctx.on('agent/created', () => {
     void refreshSessions()
     return undefined
@@ -837,12 +891,29 @@ export function mount(input: MountInput): () => void {
   // 7. The workspace watcher: external edits land in the Project window too.
   //    It rides the same coalescing refresh the tool trigger uses, so a burst
   //    of editor saves costs one walk, and its own debounce absorbs the
-  //    write-settle churn chokidar reports per file.
-  const stopWatcher = createProjectWatcher(
-    (handle as unknown as { projectRoot?: string }).projectRoot ?? process.cwd(),
-    () => { void refreshProject() },
-    error => { ctx.logger.warn(`tvision: workspace watcher failed: ${String(error)}`) },
-  )
+  //    write-settle churn chokidar reports per file. A home-directory root is
+  //    never watched: `fs.watch(recursive)` has no exclusion list, so on a
+  //    board launched from `~` it walked 40k+ directories for a tree that is
+  //    not a project (the index still refreshes after every file-mutating tool).
+  const projectRoot = (handle as unknown as { projectRoot?: string }).projectRoot ?? process.cwd()
+  let stopStartedWatcher: (() => void) | undefined
+  const warmup = setTimeout(() => {
+    void refreshProject()
+    void refreshSessions()
+    if (isHomeDirectory(projectRoot)) {
+      ctx.logger.info('tvision: workspace watcher off — the project root is the home directory')
+      return
+    }
+    stopStartedWatcher = createProjectWatcher(
+      projectRoot,
+      () => { void refreshProject() },
+      error => { ctx.logger.warn(`tvision: workspace watcher failed: ${String(error)}`) },
+    )
+  }, POST_BOOT_WARMUP_MS)
+  const stopWatcher = (): void => {
+    clearTimeout(warmup)
+    stopStartedWatcher?.()
+  }
 
   // 6. Background jobs: a service subscription, not session events — a job
   //    outlives the turn that started it. The callback only runs when a
@@ -1019,20 +1090,29 @@ export function mount(input: MountInput): () => void {
   const escapeFlush = (): void => app.flushInput()
   terminal.onEscapeTimeout = escapeFlush
   terminal.setTitle(`tvision — ${String(agent.id)}`)
-  app.start()
-
-  // 6. The repaint pump. Everything above only *marks* frames due; without this
-  //    loop the desktop paints once at mount and never again, no matter what the
-  //    agent streams or the user types. The demo has its own; this is the one
-  //    the real profile runs on.
-  const stopFrameLoop = app.startFrameLoop()
-
-  // 5. Terminal input: raw mode in, decoded events out. The terminal owns the
-  //    ESC timeout, because only it knows when input went quiet.
-  terminal.start(
-    chunk => app.feed(chunk),
-    () => app.handle({ type: 'resize', columns: terminal.columns, rows: terminal.rows }),
-  )
+  // The alternate screen is now the app's, and any library that writes to
+  // stderr from here on would land in the middle of the grid. The guard hands
+  // those lines to the logger until `app.stop()` gives the screen back.
+  const screen = captureStrayOutput(screenOutputSink(ctx))
+  let stopFrameLoop: (() => void) | undefined
+  try {
+    app.start()
+    // 6. The repaint pump. Everything above only *marks* frames due; without this
+    //    loop the desktop paints once at mount and never again, no matter what the
+    //    agent streams or the user types. The demo has its own; this is the one
+    //    the real profile runs on.
+    stopFrameLoop = app.startFrameLoop()
+    // 5. Terminal input: raw mode in, decoded events out. The terminal owns the
+    //    ESC timeout, because only it knows when input went quiet.
+    terminal.start(
+      chunk => app.feed(chunk),
+      () => app.handle({ type: 'resize', columns: terminal.columns, rows: terminal.rows }),
+    )
+  } catch (error) {
+    stopFrameLoop?.()
+    screen.restore()
+    throw error
+  }
 
   return () => {
     // Stop the watcher first: an event landing after teardown would schedule
@@ -1040,7 +1120,7 @@ export function mount(input: MountInput): () => void {
     stopWatcher()
     // Stop the pump first: a tick that lands after the alternate screen is
     // left paints a frame onto the shell the user just got back.
-    stopFrameLoop()
+    stopFrameLoop?.()
     offSession()
     offStatus()
     offSubStart()
@@ -1051,7 +1131,14 @@ export function mount(input: MountInput): () => void {
     offQuestions()
     offBreakpoints()
     terminal.onEscapeTimeout = undefined
-    app.stop()
+    try {
+      app.stop()
+    } finally {
+      // The alternate screen is gone; stderr belongs to the shell again.
+      // Restore before `handle.dispose`, whose goodbye and failure messages
+      // must be readable on the terminal the user just got back.
+      screen.restore()
+    }
     terminal.stop()
     handle.dispose()
     void size

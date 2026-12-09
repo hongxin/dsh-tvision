@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.9.1 — 2026-12-09
+
+### The boot path no longer fills windows that are not on screen
+
+Measured on a WalnutPi 1B (4×A53, `dsh --profile tvision` from `~`): the path to
+the first frame was 28 s, and three things in mount were on it that the first
+frame never reads — the Sessions window's first fill, the Project index walk,
+and the workspace watcher:
+
+- **Sessions filled at mount.** `refreshSessions()` lists the store (a scan of
+  every project directory) and then reads up to `SESSION_TITLE_LIMIT` (40) logs
+  for titles; moving the store aside was worth ~1.2 s of the boot on that board.
+- **The index walked at mount.** Up to 4000 entries of `readdirSync` before the
+  first frame, for the F7 window.
+- **`fs.watch(root, { recursive: true })` started in mount.** The native
+  recursive watch has no exclusion list, so from `~` it registered an inotify
+  watch on every one of 43k directories (a second of A53 time, and an ENOSPC
+  risk against the per-user watch budget) for a tree that is not a project.
+
+Now all three wait `POST_BOOT_WARMUP_MS` (1.5 s) after mount, and a home-directory
+root is never watched (the index still refreshes after every file-mutating tool,
+so the Project window stays honest). Later refreshes are unchanged. With V8
+compile caching and `hmr` off on the same board this is 28 → 17.4 s; the
+remaining time is the harness's module graph (3831 files), not the desktop.
+
+### A plugin's stderr no longer paints over the grid
+
+The DeepSeek provider reports every successful `/models` load with
+`console.error` — `dsh-llm-deepseek`'s listing cache has no console exporter for
+`ctx.logger`, so its info callback writes to stderr directly. On the pty tvision
+runs on, stderr is the same device as stdout, so the line landed in the middle of
+the alternate screen. The renderer repaints only changed cells, so it could sit
+there until a full repaint — and the ten-minute listing refresh brought it back:
+
+    [llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)
+
+`src/term/stray-output.ts` now takes `console.*` and `process.stderr.write` for
+exactly the lifetime of the alternate screen — both the resume splash and the
+desktop — splits what was written into lines, and hands them to `ctx.logger`.
+The shell gets stderr back on teardown, tvision's own error lines are written
+after the restore, and a logger exporter that writes back to console cannot
+recurse. The guard is generic: any plugin that logs to stderr during a session
+is covered, not just this message.
+
+The boot-path change above was verified with a real `dsh --profile tvision` boot
+under an 80×24 pty on three boards (frames below). For this release, L0 grew to
+855 tests; the guard was also checked against a real `ModelListingCache` load —
+the exact line was captured, not printed — and a headless-terminal replay showed
+the pre-guard grid carrying the line while the guarded grid did not. The pty
+rungs (L1–L3) could not run in the authoring sandbox (no pty devices) and remain
+to be run from a normal shell.
+
 ## 0.9.0 — 2026-11-28
 
 ### MCP tools as ordinary tool cards, and the question dialog's producer back
